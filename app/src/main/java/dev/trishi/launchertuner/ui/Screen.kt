@@ -163,7 +163,7 @@ fun DuoScreen(vm: DuoViewModel = viewModel()) {
                 )
 
                 Text(
-                    "Home screen only. The pose is re-learned when you arrive here, when you touch the screen, when you pull down the shade, and when you open recents — the fold pauses during each of those and resumes once the reading settles.",
+                    "Picking the phone up is what starts a calibration, so the centre is ready before you look at the screen. It re-learns when you arrive on the home screen, when you touch it, when you pull down the shade, and when you open recents. Laid down, the effect waits.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
