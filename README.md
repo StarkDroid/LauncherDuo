@@ -56,6 +56,12 @@ leaves the foreground. There is no internet permission.
 
 ## Calibration lifecycle
 
+0. **Nothing happens unless the phone is in a hand.** A phone lying on a table has
+   no edge to bend toward, and a heading measured from it is meaningless. The state
+   comes from `android.sensor.pick_up_gesture` — the same hardware trigger the system
+   uses for lift-to-wake, a binary 1 up / 0 down — backed up on devices without it by
+   tremor and attitude-drift analysis. While the phone rests on a surface the effect
+   draws nothing, calibrates nothing and says nothing.
 1. Flipping the switch **in the app** does not calibrate anything. It arms the
    service and sets a "waiting for the home screen" flag; the overlay stays hidden
    even if the sensors move.
@@ -71,7 +77,9 @@ leaves the foreground. There is no internet permission.
    or a strict no-motion rule never settles; a median does, and it still refuses to
    commit during a deliberate turn. A chip reports "Recalibrating…" — only if the
    wait actually exceeded 400 ms — and then "Fold ready".
-4. The centre is the heading the screen faces at the moment the window commits.
+4. Lifting the phone starts the same calibration immediately, before it is even
+   looked at, so the centre is ready the moment the launcher is.
+5. The centre is the heading the screen faces at the moment the window commits.
    `TYPE_GAME_ROTATION_VECTOR` becomes a rotation matrix, that matrix is remapped so
    the viewing direction is the frame's vertical reference, and
    `SensorManager.getOrientation` reports its compass heading. The fold is driven by
@@ -79,14 +87,14 @@ leaves the foreground. There is no internet permission.
    stays where it was calibrated, and the same amount with opposite signs for equal
    turns either way. Rolling the phone in the hand or pitching it top-to-bottom does
    not enter the signal at all.
-5. The heading is only read while the screen faces sideways, within 45° of the
+6. The heading is only read while the screen faces sideways, within 45° of the
    horizon: a phone lying flat or facing the ceiling has no meaningful left turn.
    On top of that, nothing bends until the phone has physically left the committed
    attitude by 4°. That second check is the angle between two attitudes — a trace,
    the same number whichever way the platform orders its axes — so a signed heading
    that is somehow wrong cannot produce a fold on its own. When the two disagree the
    service logs it instead of warping.
-6. A tap, or pulling down the shade, hides the fold instantly and re-runs step 3,
+7. A tap, or pulling down the shade, hides the fold instantly and re-runs step 3,
    rate limited to one recalibration per 1.2 s. Launcher content changes only count
    while the fold is actually on screen: the clock and the At a Glance card repaint
    by themselves, and interrupting for those would make the effect blink. Leaving
@@ -120,7 +128,13 @@ came from a wrong number rather than a wrong idea:
   attitudes, which does not depend on any axis convention, so a heading that is
   somehow wrong can block the fold but cannot invent one.
 - **The fold only ever draws on the launcher**, only after a confirmed arrival there,
-  and only once a centre was committed while the launcher was in front.
+  only while the phone is in a hand, and only once a centre was committed while the
+  launcher was in front.
+- **"In a hand" bands come from measurements, not guesses.** A Pixel 9a lying on a
+  desk registers ~0.05 m/s² of tremor and drifts up to ~0.3°/s, because buildings
+  shake. Entering `held` therefore needs 0.20 m/s² or 0.70°/s; leaving needs both
+  under 0.12 m/s² and 0.45°/s for several seconds. Tightening those bands is how the
+  effect starts refusing to work in someone's hand — `HandDetectorTest` covers it.
 
 If you change any of the above, change the tests in the same commit and say why.
 

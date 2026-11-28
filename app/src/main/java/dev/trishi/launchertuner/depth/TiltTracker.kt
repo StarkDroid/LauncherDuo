@@ -9,6 +9,7 @@ import android.os.SystemClock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.sqrt
 
 /**
  * How far the phone has been turned left or right, measured against a calibrated
@@ -37,19 +38,33 @@ import kotlin.math.exp
  * the median heading rather than an instantaneous one and settles as soon as most
  * of its samples agree.
  */
-class TiltTracker(
+internal class TiltTracker(
     context: Context,
     private val onChange: (yawDeg: Float, depth: Float) -> Unit,
 ) : SensorEventListener {
 
     private val sensors = context.getSystemService(SensorManager::class.java)
-    private val sensor: Sensor? =
+    private val rotationSensor: Sensor? =
         sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
             ?: sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    // Gravity-free acceleration: near zero on a table, always moving in a hand.
+    private val motionSensor: Sensor? =
+        sensors.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+            ?: sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    // The same trigger SystemUI uses for lift-to-wake, if the device has one. It is
+    // a hardware gesture, so it costs nothing to keep registered.
+    private val pickUpSensor: Sensor? =
+        sensors.getDefaultSensor(PICK_UP_SENSOR)
 
     private val rotation = FloatArray(9)
     private val facing = FloatArray(9)
     private val angles = FloatArray(3)
+    private val previousRotation = FloatArray(9)
+    private val hand = HandDetector(usesGesture = pickUpSensor != null)
+    private var hasPrevious = false
+    private var wanderRate = 0f
+    private var acceleration = 0f
+    private var heartbeatAt = 0L
 
     private var armed = false
     private var listening = false
@@ -71,6 +86,12 @@ class TiltTracker(
     /** Reports "start" when a recalibration begins and "ready" when it commits. */
     var onStatus: ((String) -> Unit)? = null
 
+    /** Reports the phone leaving or coming back to a surface. */
+    var onHand: ((HandDetector.Event) -> Unit)? = null
+
+    /** True while the phone is in a hand rather than resting somewhere. */
+    fun isHeld(): Boolean = hand.held
+
     // One-euro filter state.
     private var filtered = 0f
     private var derivative = 0f
@@ -82,14 +103,20 @@ class TiltTracker(
     private var lastTimestamp = 0L
 
     fun start(): Boolean {
-        val s = sensor
+        val s = rotationSensor
         if (s == null) {
             android.util.Log.w("TunerDepth", "no rotation sensor")
             return false
         }
         if (listening) return true
         listening = sensors.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME)
-        android.util.Log.d("TunerDepth", "rotation sensor ${s.name} registered=$listening")
+        motionSensor?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        pickUpSensor?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
+        android.util.Log.d(
+            "TunerDepth",
+            "rotation=${s.name} motion=${motionSensor?.name ?: "none"} " +
+                "pickup=${pickUpSensor?.name ?: "none"}",
+        )
         return listening
     }
 
@@ -98,6 +125,7 @@ class TiltTracker(
             runCatching { sensors.unregisterListener(this) }
             listening = false
         }
+        hasPrevious = false
         pause()
     }
 
@@ -135,6 +163,29 @@ class TiltTracker(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        when (event.sensor.type) {
+            PICK_UP_SENSOR -> {
+                // A binary state, not an edge: 1 while the phone is up, 0 once it is
+                // back on a surface. SystemUI reads it the same way for lift-to-wake.
+                val up = (event.values.getOrNull(0) ?: 0f) >= 1f
+                val now = SystemClock.elapsedRealtime()
+                val coming = if (up) hand.reportPickUp(now) else hand.reportPutDown()
+                if (coming != HandDetector.Event.NONE) report(coming, now)
+                return
+            }
+            Sensor.TYPE_LINEAR_ACCELERATION, Sensor.TYPE_ACCELEROMETER -> {
+                val v = event.values
+                val magnitude = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+                // An uncalibrated accelerometer still carries gravity; the
+                // deviation from 1 g is the part a table cannot produce.
+                acceleration =
+                    if (event.sensor.type == Sensor.TYPE_LINEAR_ACCELERATION) magnitude
+                    else abs(magnitude - GRAVITY)
+                return
+            }
+            else -> Unit
+        }
+
         val values = event.values
         if (values.size < 3) return
         SensorManager.getRotationMatrixFromVector(rotation, values)
@@ -153,6 +204,16 @@ class TiltTracker(
         }
         lastTimestamp = event.timestamp
 
+        // Is the phone in a hand? Attitude wander and tremor decide it, with the
+        // hardware lift-to-wake gesture able to short-circuit the wait.
+        if (hasPrevious) {
+            wanderRate = PoseCalibration.strayedDeg(previousRotation, rotation) / dt
+        }
+        for (i in 0 until 9) previousRotation[i] = rotation[i]
+        hasPrevious = true
+        val now = SystemClock.elapsedRealtime()
+        report(hand.update(acceleration, wanderRate * dt, dt, now), now)
+
         // A heading only means something while the screen faces sideways. R[8] is
         // the cosine of the angle between the screen normal and straight up, so it
         // is ~0 held in the hand and ~1 flat on a table, where the heading would be
@@ -160,13 +221,17 @@ class TiltTracker(
         val sideways = abs(rotation[8]) <= FACING_COS_LIMIT
 
         if (calibrating) {
-            calibrationStep(sideways)
+            calibrationStep(sideways && hand.held)
             onChange(0f, 0f)
             return
         }
-        if (!armed || !sideways) {
+        if (!armed || !sideways || !hand.held) {
+            // Not in a hand, or facing the ceiling: nothing to measure and nothing
+            // to draw. A phone on a desk has no "left" to bend toward.
+            heartbeat(now)
+
             depth = 0f
-            DepthEngine.publishCentered(armed && sideways)
+            DepthEngine.publishCentered(false)
             onChange(0f, 0f)
             return
         }
@@ -208,8 +273,19 @@ class TiltTracker(
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    private fun calibrationStep(sideways: Boolean) {
+    /**
+     * @param ready the phone is in a hand and facing sideways, so there is a heading
+     * worth learning. Until then the window simply does not open: a desk has no
+     * "left" to bend toward, and restarting a window every 700 ms to discover that
+     * again would only make noise.
+     */
+    private fun calibrationStep(ready: Boolean) {
         val now = SystemClock.elapsedRealtime()
+        if (!ready) {
+            windowOpenedAt = 0L
+            windowSamples = 0
+            return
+        }
         if (windowOpenedAt == 0L) {
             windowOpenedAt = now
             windowSamples = 0
@@ -226,13 +302,13 @@ class TiltTracker(
         // jumps by 360° when the reading crosses north.
         windowCarried += PoseCalibration.wrap(PoseCalibration.toDegrees(angles[0] - windowLast))
         windowLast = angles[0]
-        if (sideways && windowSamples < windowYaw.size) {
+        if (windowSamples < windowYaw.size) {
             windowYaw[windowSamples++] = windowCarried
         }
         if (now - windowOpenedAt < PoseCalibration.WINDOW_MS) return
 
         if (windowSamples < PoseCalibration.MIN_SAMPLES) {
-            retry("screen not held upright")
+            retry("too few samples")
             return
         }
         if (!PoseCalibration.isSettled(windowYaw, windowSamples)) {
@@ -278,6 +354,28 @@ class TiltTracker(
         onStatus?.invoke("ready")
     }
 
+    private fun report(coming: HandDetector.Event, now: Long) {
+        if (coming == HandDetector.Event.NONE) return
+        android.util.Log.d(
+            "TunerDepth",
+            (if (coming == HandDetector.Event.PICKED_UP) "picked up" else "put down") +
+                " at tremor " + String.format("%.3f", hand.energy) +
+                " m/s², drift " + String.format("%.2f", hand.wander) + "°/s",
+        )
+        onHand?.invoke(coming)
+    }
+
+    /** Once every couple of seconds, say why the fold is idle. */
+    private fun heartbeat(now: Long) {
+        if (now - heartbeatAt < 2000L) return
+        heartbeatAt = now
+        android.util.Log.d(
+            "TunerDepth",
+            "idle: tremor " + String.format("%.3f", hand.energy) + " m/s², drift " +
+                String.format("%.2f", hand.wander) + "°/s, held=" + hand.held,
+        )
+    }
+
     /** The two measurements disagree: report it instead of bending the screen. */
     private fun warn(strayed: Float) {
         val now = SystemClock.elapsedRealtime()
@@ -310,6 +408,16 @@ class TiltTracker(
     }
 
     private companion object {
+        const val GRAVITY = 9.80665f
+
+        /**
+         * `android.sensor.pick_up_gesture`, the trigger behind lift-to-wake. The
+         * platform declares the constant outside the public SDK, so it is named by
+         * its stable sensor type id; absent on devices without the gesture, where
+         * tremor and drift detect the same thing.
+         */
+        const val PICK_UP_SENSOR = 25
+
         /** sin(60°): the screen may point at most this far above or below the horizon. */
         const val FACING_COS_LIMIT = 0.8660f
 

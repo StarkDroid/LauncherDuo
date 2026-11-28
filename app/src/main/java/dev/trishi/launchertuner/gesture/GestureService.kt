@@ -15,6 +15,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import dev.trishi.launchertuner.depth.DepthEngine
 import dev.trishi.launchertuner.depth.DepthOverlayView
+import dev.trishi.launchertuner.depth.HandDetector
 import dev.trishi.launchertuner.depth.TiltTracker
 
 /**
@@ -68,6 +69,7 @@ class GestureService : AccessibilityService() {
                 if (state == "start") delayChip("Recalibrating…") else readyChip()
             }
         }
+        tilt.onHand = ::onHand
         DepthEngine.addListener(depthListener)
         registerScreenReceiver()
         // Never resume on our own after a reboot or a service rebind. The user
@@ -280,6 +282,34 @@ class GestureService : AccessibilityService() {
             tilt.pause()
             DepthEngine.clearFrame()
             DepthEngine.reset()
+        }
+    }
+
+    /**
+     * The phone came up off a surface, or went back down onto one.
+     */
+    private fun onHand(coming: HandDetector.Event) {
+        if (!DepthEngine.enabled) return
+        when (coming) {
+            // Lifting the phone is the earliest possible moment to learn the pose,
+            // so the centre is ready by the time it is looked at.
+            HandDetector.Event.PICKED_UP -> {
+                lastRecalibrationAt = SystemClock.elapsedRealtime()
+                if (onHome && !awaitHome && !isLocked()) {
+                    overlay?.visibility = View.INVISIBLE
+                    tilt.beginRecalibration()
+                } else {
+                    awaitHome = true
+                }
+            }
+            // On a surface there is no edge to bend toward: stop, and wait for the
+            // next lift rather than recalibrating around a desk.
+            HandDetector.Event.PUT_DOWN -> {
+                overlay?.visibility = View.INVISIBLE
+                hideChip()
+                tilt.pause()
+            }
+            HandDetector.Event.NONE -> Unit
         }
     }
 
