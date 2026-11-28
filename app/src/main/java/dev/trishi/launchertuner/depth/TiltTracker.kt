@@ -111,7 +111,7 @@ internal class TiltTracker(
         if (listening) return true
         listening = sensors.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME)
         motionSensor?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
-        pickUpSensor?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
+        armPickUp()
         android.util.Log.d(
             "TunerDepth",
             "rotation=${s.name} motion=${motionSensor?.name ?: "none"} " +
@@ -165,12 +165,15 @@ internal class TiltTracker(
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
             PICK_UP_SENSOR -> {
-                // A binary state, not an edge: 1 while the phone is up, 0 once it is
-                // back on a surface. SystemUI reads it the same way for lift-to-wake.
-                val up = (event.values.getOrNull(0) ?: 0f) >= 1f
+                // One-shot and lift-only: the device reports 1 and then disarms
+                // itself, and its event log never contains a 0. So it can only ever
+                // say "picked up", the surface half of the state comes from posture,
+                // and it has to be re-armed for the next lift.
                 val now = SystemClock.elapsedRealtime()
-                val coming = if (up) hand.reportPickUp(now) else hand.reportPutDown()
-                if (coming != HandDetector.Event.NONE) report(coming, now, "lift gesture")
+                if ((event.values.getOrNull(0) ?: 0f) >= 1f) {
+                    report(hand.reportPickUp(now), now, "lift gesture")
+                }
+                armPickUp()
                 return
             }
             Sensor.TYPE_LINEAR_ACCELERATION, Sensor.TYPE_ACCELEROMETER -> {
@@ -354,6 +357,17 @@ internal class TiltTracker(
         onStatus?.invoke("ready")
     }
 
+    /**
+     * Re-arming needs a real unregister: SensorService drops a repeat registration
+     * from the same listener with "Listener already registered", which would leave
+     * the gesture disarmed and the trigger dead after the first lift.
+     */
+    private fun armPickUp() {
+        val s = pickUpSensor ?: return
+        runCatching { sensors.unregisterListener(this, s) }
+        runCatching { sensors.registerListener(this, s, SensorManager.SENSOR_DELAY_NORMAL) }
+    }
+
     private fun report(coming: HandDetector.Event, now: Long, from: String = "motion") {
         if (coming == HandDetector.Event.NONE) return
         android.util.Log.d(
@@ -411,10 +425,10 @@ internal class TiltTracker(
         const val GRAVITY = 9.80665f
 
         /**
-         * `android.sensor.pick_up_gesture`, the trigger behind lift-to-wake. The
-         * platform declares the constant outside the public SDK, so it is named by
-         * its stable sensor type id; absent on devices without the gesture, where
-         * tremor and drift detect the same thing.
+         * `android.sensor.pick_up_gesture`, the trigger behind lift-to-wake, and a
+         * one-shot lift-only sensor: it reports 1 and disarms, never 0. The platform
+         * keeps the constant out of the public SDK, so it is named by its stable
+         * type id, and devices without it fall back to tremor and drift.
          */
         const val PICK_UP_SENSOR = 25
 

@@ -59,11 +59,17 @@ leaves the foreground. There is no internet permission.
 0. **Nothing happens unless the phone is in a hand.** A phone lying on a table has
    no edge to bend toward, and a heading measured from it is meaningless. The state
    comes from `android.sensor.pick_up_gesture` — the same hardware trigger the system
-   uses for lift-to-wake, a binary 1 up / 0 down — backed up by tremor and
-   attitude-drift analysis, which is also what catches a lift the gesture misses. A
-   phone is only released back to "on a surface" when it is lying flat *and*
-   motionless, never merely because time passed. While it rests, the effect draws
-   nothing, calibrates nothing and says nothing.
+   uses for lift-to-wake — backed up by tremor and attitude-drift analysis, which is
+   also what catches a lift the gesture misses. On a Pixel 9a that sensor is
+   **one-shot and lift-only**: its event log holds nothing but 1s, and it disarms
+   itself after each trigger, so it can say "picked up" but never "put down". The
+   tracker re-arms it after every event, and the surface half of the state comes from
+   posture instead: a phone is only released when it is lying flat *and* motionless,
+   never merely because time passed. While it rests, the effect draws nothing,
+   calibrates nothing and says nothing.
+   (`android.sensor.device_orientation` was considered for that posture bit and left
+   out: its meaning had to be guessed from a log of only flat poses, while the screen
+   normal against world up is a single element of a matrix already in hand.)
 1. Flipping the switch **in the app** does not calibrate anything. It arms the
    service and sets a "waiting for the home screen" flag; the overlay stays hidden
    even if the sensors move.
