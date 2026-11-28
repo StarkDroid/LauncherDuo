@@ -23,12 +23,13 @@ class HandDetectorTest {
         tremor: (Float) -> Float,
         drift: (Float) -> Float,
         startedAt: Long = 0L,
+        flat: Boolean = false,
     ): Int {
         var events = 0
         val samples = (seconds / dt).toInt()
         for (i in 0..samples) {
             val t = i * dt
-            if (detector.update(tremor(t), abs(drift(t)) * dt, dt, startedAt + (t * 1000).toLong()) !=
+            if (detector.update(tremor(t), abs(drift(t)) * dt, dt, startedAt + (t * 1000).toLong(), flat) !=
                 HandDetector.Event.NONE
             ) {
                 events++
@@ -43,7 +44,7 @@ class HandDetectorTest {
     @Test
     fun aPhoneOnATableIsNeverHeld() {
         val detector = HandDetector()
-        assertEquals(0, run(detector, 10f, noTremor(), tableDrift()))
+        assertEquals(0, run(detector, 10f, noTremor(), tableDrift(), flat = true))
         assertFalse(detector.held)
     }
 
@@ -63,7 +64,7 @@ class HandDetectorTest {
         assertTrue(detector.held)
         // The estimates need about a second to fall to desk level, then 2.5 s of
         // rest before the phone counts as put down.
-        val events = run(detector, 6f, deskTremor, deskDrift, startedAt = 10_000L)
+        val events = run(detector, 11f, deskTremor, deskDrift, startedAt = 10_000L, flat = true)
         assertEquals(1, events)
         assertFalse("a desk must be able to end the hold", detector.held)
     }
@@ -71,7 +72,7 @@ class HandDetectorTest {
     @Test
     fun liftingItOffTheTableIsDetectedOnce() {
         val detector = HandDetector()
-        run(detector, 1f, noTremor(), tableDrift())
+        run(detector, 1f, noTremor(), tableDrift(), flat = true)
         // The lift itself: a second of real acceleration, then a hand holding still.
         val held = { t: Float -> if (t < 1f) 0.9f + 0.4f * sin(t * 9f) else 0.11f + 0.05f * sin(t * 7f) }
         val drifting = { t: Float -> if (t < 1f) 40f else 1.2f }
@@ -100,10 +101,10 @@ class HandDetectorTest {
         val detector = HandDetector()
         run(detector, 1f, { 1.2f }, { 30f })
         assertTrue(detector.held)
-        val rest = run(detector, 1.5f, noTremor(), tableDrift(), startedAt = 10_000L)
-        assertEquals("a momentary pause must not drop the fold", 0, rest)
+        val rest = run(detector, 4f, noTremor(), tableDrift(), startedAt = 10_000L, flat = true)
+        assertEquals("a moment on a table must not drop the fold", 0, rest)
         assertTrue(detector.held)
-        val more = run(detector, 3f, noTremor(), tableDrift(), startedAt = 12_000L)
+        val more = run(detector, 9f, noTremor(), tableDrift(), startedAt = 14_000L, flat = true)
         assertEquals(1, more)
         assertFalse(detector.held)
     }
@@ -112,10 +113,10 @@ class HandDetectorTest {
     fun aBriefPauseInTheAirKeepsTheFold() {
         val detector = HandDetector()
         run(detector, 1f, { 1.2f }, { 30f })
-        run(detector, 1.2f, noTremor(), tableDrift(), startedAt = 10_000L)   // held still for a moment
+        run(detector, 5f, noTremor(), tableDrift(), startedAt = 10_000L, flat = true)     // a moment face up
         assertTrue(detector.held)
-        run(detector, 0.2f, { 0.5f }, { 5f }, startedAt = 12_000L)           // moves again
-        run(detector, 1.2f, noTremor(), tableDrift(), startedAt = 13_000L)   // rests again
+        run(detector, 0.2f, { 0.5f }, { 5f }, startedAt = 15_000L)                        // moves again
+        run(detector, 5f, noTremor(), tableDrift(), startedAt = 16_000L, flat = true)     // rests again
         assertTrue("the rest timer restarts after motion", detector.held)
     }
 
@@ -135,23 +136,40 @@ class HandDetectorTest {
      */
     @Test
     fun theHardwareGestureDecidesOutright() {
-        val detector = HandDetector(usesGesture = true)
-        assertEquals(0, run(detector, 5f, { 0.052f }, { 0.08f }))
-        assertFalse(detector.held)
+        val detector = HandDetector()
+        assertEquals(0, run(detector, 5f, { 0.052f }, { 0.08f }, flat = true))
+        assertFalse("a desk is not a hand", detector.held)
 
+        // The gesture lifting it: held at once, from desk-level motion data.
         assertEquals(HandDetector.Event.PICKED_UP, detector.reportPickUp(5000L))
-        // A desk drifts a little; that alone must not look like a hand, but it must
-        // also not be mistaken for one, and the long grace keeps a still hand held.
-        assertEquals(0, run(detector, 5f, { 0.052f }, { 0.3f }, startedAt = 5000L))
-        assertTrue("gesture devices get the longer rest window", detector.held)
+        assertEquals("repeated lifts do not re-fire", HandDetector.Event.NONE, detector.reportPickUp(5100L))
+        // Held and upright: a quarter of a minute of desk-level signal must not end
+        // it, because only lying flat counts as a surface.
+        assertEquals(0, run(detector, 15f, { 0.052f }, { 0.3f }, startedAt = 5000L))
+        assertTrue("upright is never a table", detector.held)
+        // The gesture putting it back down.
         assertEquals(HandDetector.Event.PUT_DOWN, detector.reportPutDown())
         assertFalse(detector.held)
         assertEquals("repeated put-downs do not re-fire", HandDetector.Event.NONE, detector.reportPutDown())
     }
 
+    /**
+     * The false negative that would ruin the effect: a phone held very still in a
+     * hand measures just like one lying on a desk — the same 0.05 m/s² of tremor —
+     * except that it is not flat. Ten minutes of that must not end the fold.
+     */
+    @Test
+    fun aSteadyHandIsNeverMistakenForADesk() {
+        val detector = HandDetector()
+        run(detector, 1f, { 1.2f }, { 6f })
+        assertTrue(detector.held)
+        assertEquals(0, run(detector, 600f, { 0.045f }, { 0.05f }, startedAt = 10_000L))
+        assertTrue(detector.held)
+    }
+
     @Test
     fun aMissedGestureStillRecoversFromMotion() {
-        val detector = HandDetector(usesGesture = true)
+        val detector = HandDetector()
         assertEquals(1, run(detector, 2f, { 0.4f }, { 2f }, startedAt = 20_000L))
         assertTrue(detector.held)
     }
@@ -159,7 +177,7 @@ class HandDetectorTest {
     @Test
     fun noSampleMeansNoOpinion() {
         val detector = HandDetector()
-        assertEquals(HandDetector.Event.NONE, detector.update(5f, 90f, 0f, 0L))
+        assertEquals(HandDetector.Event.NONE, detector.update(5f, 90f, 0f, 0L, flat = true))
         assertFalse(detector.held)
     }
 }

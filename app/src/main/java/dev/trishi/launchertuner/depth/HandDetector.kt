@@ -16,11 +16,12 @@ import kotlin.math.abs
  *   drifts.
  *
  * Either one on its own is enough to say "held", which is what keeps a very still
- * hand from being mistaken for a desk: tremor fades, drift does not. Leaving needs
- * *both* under the exit ceilings and staying there for [REST_MS], and the exit
- * ceilings sit below the entry ones so the decision cannot flicker at a threshold.
- * The bands are set from a measured desk: a table on its own registers about
- * 0.05 m/s² of tremor and 0.3°/s of drift, because buildings shake.
+ * hand from being mistaken for a desk: tremor fades, drift does not.
+ *
+ * Leaving the state is deliberately harder than entering it, and does not rest on
+ * timing alone: the phone has to be **lying flat** as well as motionless, because a
+ * calm hand measures the same 0.05 m/s² of tremor that a desk does. Screen toward
+ * the ceiling or the floor is the one posture no arm holds and every table has.
  *
  * On a device with the lift-to-wake gesture, that sensor's 1 and 0 decide the
  * state outright and these estimates only act as a timeout in case a device never
@@ -29,7 +30,7 @@ import kotlin.math.abs
  *
  * Pure arithmetic, no Android: covered by `HandDetectorTest`.
  */
-internal class HandDetector(private val usesGesture: Boolean = false) {
+internal class HandDetector {
 
     enum class Event { NONE, PICKED_UP, PUT_DOWN }
 
@@ -54,8 +55,16 @@ internal class HandDetector(private val usesGesture: Boolean = false) {
      * @param degrees      attitude change since the previous sample, degrees.
      * @param seconds      time since the previous sample, seconds.
      * @param now          monotonic clock, milliseconds.
+     * @param flat         the screen points at the ceiling or the floor, which no
+     *                     hand does for long and every surface does.
      */
-    fun update(acceleration: Float, degrees: Float, seconds: Float, now: Long): Event {
+    fun update(
+        acceleration: Float,
+        degrees: Float,
+        seconds: Float,
+        now: Long,
+        flat: Boolean,
+    ): Event {
         if (seconds <= 0f) return Event.NONE
         val rate = degrees / seconds
         val alpha = alpha(TAU_S, seconds)
@@ -71,14 +80,13 @@ internal class HandDetector(private val usesGesture: Boolean = false) {
             }
             return Event.NONE
         }
-        // Held. Leaving needs *both* signals under the desk ceiling and staying
-        // there: an arm that pauses for a second is still an arm. A device with the
-        // hardware gesture gets a longer grace, because its own sensor will say so
-        // when the phone actually goes back down.
-        val needed = if (usesGesture) GESTURE_REST_MS else REST_MS
-        if (energy < EXIT_ENERGY && wander < EXIT_WANDER) {
+        // Held. A calm hand and a desk can read the same tremor, so time alone is
+        // not the evidence — the phone has to be *lying flat* as well as motionless,
+        // which is the one thing a hand does not do for long. The window is generous
+        // so that leaning elbows on a table does not end the fold.
+        if (flat && energy < EXIT_ENERGY && wander < EXIT_WANDER) {
             if (restingSince == 0L) restingSince = now
-            if (now - restingSince >= needed) return finishRest()
+            if (now - restingSince >= FLAT_EXIT_MS) return finishRest()
             return Event.NONE
         }
         restingSince = 0L
@@ -130,10 +138,7 @@ internal class HandDetector(private val usesGesture: Boolean = false) {
         const val EXIT_ENERGY = 0.12f
         const val EXIT_WANDER = 0.45f
 
-        /** How long both signals must stay low before it counts as put down. */
-        const val REST_MS = 3000L
-
-        /** Longer with a gesture, since that sensor is expected to say when it is down. */
-        const val GESTURE_REST_MS = 8000L
+        /** How long flat and motionless counts as put down. */
+        const val FLAT_EXIT_MS = 8000L
     }
 }

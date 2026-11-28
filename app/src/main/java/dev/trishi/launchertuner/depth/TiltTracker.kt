@@ -60,7 +60,7 @@ internal class TiltTracker(
     private val facing = FloatArray(9)
     private val angles = FloatArray(3)
     private val previousRotation = FloatArray(9)
-    private val hand = HandDetector(usesGesture = pickUpSensor != null)
+    private val hand = HandDetector()
     private var hasPrevious = false
     private var wanderRate = 0f
     private var acceleration = 0f
@@ -170,7 +170,7 @@ internal class TiltTracker(
                 val up = (event.values.getOrNull(0) ?: 0f) >= 1f
                 val now = SystemClock.elapsedRealtime()
                 val coming = if (up) hand.reportPickUp(now) else hand.reportPutDown()
-                if (coming != HandDetector.Event.NONE) report(coming, now)
+                if (coming != HandDetector.Event.NONE) report(coming, now, "lift gesture")
                 return
             }
             Sensor.TYPE_LINEAR_ACCELERATION, Sensor.TYPE_ACCELEROMETER -> {
@@ -204,6 +204,12 @@ internal class TiltTracker(
         }
         lastTimestamp = event.timestamp
 
+        // A heading only means something while the screen faces sideways. R[8] is
+        // the cosine of the angle between the screen normal and straight up, so it
+        // is ~0 held in the hand and ~1 flat on a table, where the heading would be
+        // ill-conditioned and report a phantom turn.
+        val sideways = abs(rotation[8]) <= FACING_COS_LIMIT
+
         // Is the phone in a hand? Attitude wander and tremor decide it, with the
         // hardware lift-to-wake gesture able to short-circuit the wait.
         if (hasPrevious) {
@@ -212,13 +218,7 @@ internal class TiltTracker(
         for (i in 0 until 9) previousRotation[i] = rotation[i]
         hasPrevious = true
         val now = SystemClock.elapsedRealtime()
-        report(hand.update(acceleration, wanderRate * dt, dt, now), now)
-
-        // A heading only means something while the screen faces sideways. R[8] is
-        // the cosine of the angle between the screen normal and straight up, so it
-        // is ~0 held in the hand and ~1 flat on a table, where the heading would be
-        // ill-conditioned and report a phantom turn.
-        val sideways = abs(rotation[8]) <= FACING_COS_LIMIT
+        report(hand.update(acceleration, wanderRate * dt, dt, now, !sideways), now)
 
         if (calibrating) {
             calibrationStep(sideways && hand.held)
@@ -354,12 +354,12 @@ internal class TiltTracker(
         onStatus?.invoke("ready")
     }
 
-    private fun report(coming: HandDetector.Event, now: Long) {
+    private fun report(coming: HandDetector.Event, now: Long, from: String = "motion") {
         if (coming == HandDetector.Event.NONE) return
         android.util.Log.d(
             "TunerDepth",
             (if (coming == HandDetector.Event.PICKED_UP) "picked up" else "put down") +
-                " at tremor " + String.format("%.3f", hand.energy) +
+                " by $from, tremor " + String.format("%.3f", hand.energy) +
                 " m/s², drift " + String.format("%.2f", hand.wander) + "°/s",
         )
         onHand?.invoke(coming)

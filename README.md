@@ -59,9 +59,11 @@ leaves the foreground. There is no internet permission.
 0. **Nothing happens unless the phone is in a hand.** A phone lying on a table has
    no edge to bend toward, and a heading measured from it is meaningless. The state
    comes from `android.sensor.pick_up_gesture` — the same hardware trigger the system
-   uses for lift-to-wake, a binary 1 up / 0 down — backed up on devices without it by
-   tremor and attitude-drift analysis. While the phone rests on a surface the effect
-   draws nothing, calibrates nothing and says nothing.
+   uses for lift-to-wake, a binary 1 up / 0 down — backed up by tremor and
+   attitude-drift analysis, which is also what catches a lift the gesture misses. A
+   phone is only released back to "on a surface" when it is lying flat *and*
+   motionless, never merely because time passed. While it rests, the effect draws
+   nothing, calibrates nothing and says nothing.
 1. Flipping the switch **in the app** does not calibrate anything. It arms the
    service and sets a "waiting for the home screen" flag; the overlay stays hidden
    even if the sensors move.
@@ -132,9 +134,13 @@ came from a wrong number rather than a wrong idea:
   launcher was in front.
 - **"In a hand" bands come from measurements, not guesses.** A Pixel 9a lying on a
   desk registers ~0.05 m/s² of tremor and drifts up to ~0.3°/s, because buildings
-  shake. Entering `held` therefore needs 0.20 m/s² or 0.70°/s; leaving needs both
-  under 0.12 m/s² and 0.45°/s for several seconds. Tightening those bands is how the
-  effect starts refusing to work in someone's hand — `HandDetectorTest` covers it.
+  shake — and a calm hand measures the *same* 0.05 m/s². So entering `held` needs
+  0.20 m/s² or 0.70°/s, or the hardware lift gesture, while leaving needs the phone to
+  be **lying flat** as well as under 0.12 m/s² and 0.45°/s, sustained 8 s. Upright
+  never counts as a table, and `HandDetectorTest` runs ten minutes of desk-level
+  signal held upright to keep it that way: the failure mode to avoid is the effect
+  refusing to work in someone's hand, which is far worse than a phone that stays
+  "held" on a shelf.
 
 If you change any of the above, change the tests in the same commit and say why.
 
